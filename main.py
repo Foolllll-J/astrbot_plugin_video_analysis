@@ -1097,11 +1097,13 @@ class videoAnalysis(Star):
 
         for reply in result.get("replies", []):
             agree = reply.get("agree_num", 0)
+            # 纯图楼层无正文，补占位避免出现空行
+            reply_content = reply["content"] or "（图片）"
             if agree > 0:
-                reply_text = f"#{reply['floor']} {reply['author']}：\n{reply['content']}\n\u200b\n\u200f👍{agree}"
+                reply_text = f"#{reply['floor']} {reply['author']}：\n{reply_content}\n\u200b\n\u200f👍{agree}"
             else:
                 reply_text = (
-                    f"#{reply['floor']} {reply['author']}：\n{reply['content']}"
+                    f"#{reply['floor']} {reply['author']}：\n{reply_content}"
                 )
             reply_contents = [Plain(reply_text)]
             for media in reply.get("media", []):
