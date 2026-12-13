@@ -116,6 +116,13 @@ def classify_send_error(exc: Optional[BaseException]) -> str:
     return "transient"
 
 
+def is_send_timeout(exc: Optional[BaseException]) -> bool:
+    """等待回执超时：协议端可能还在上传，请求多半已生效，重发会重复。"""
+    return isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "timeout" in str(
+        exc
+    ).lower()
+
+
 async def send_chain_once(event, content: list[Any]) -> Optional[Exception]:
     """实际发送一次，返回异常或 None；CancelledError 原样向上传播。"""
     guard = get_file_use_guard()
@@ -138,12 +145,18 @@ async def send_chain_with_retry(
     label: str = "消息",
     logger_obj=None,
 ) -> bool:
-    """带有限重试的实际发送；仅在实际成功后记录成功日志。"""
+    """带有限重试的实际发送；等待回执超时按已送达处理，避免重发造成重复。"""
     for attempt in range(max(1, attempts)):
         error = await send_chain_once(event, content)
         if error is None:
             if logger_obj:
                 logger_obj.info(f"{label}发送成功 (总尝试次数: {attempt + 1})。")
+            return True
+        if is_send_timeout(error):
+            if logger_obj:
+                logger_obj.warning(
+                    f"{label}等待响应超时，按已送达处理（不重试）。错误: {error}"
+                )
             return True
         if attempt + 1 < attempts:
             if logger_obj:
@@ -154,7 +167,7 @@ async def send_chain_with_retry(
             await asyncio.sleep(delay)
         elif logger_obj:
             logger_obj.error(
-                f"{label}发送最终失败 ({attempts} 次重试)。错误: {error}",
+                f"{label}发送最终失败 (共尝试 {attempts} 次)。错误: {error}",
                 exc_info=True,
             )
     return False
@@ -194,6 +207,11 @@ async def send_merge_forward(
             if logger_obj:
                 logger_obj.warning(f"{label}被协议端拒绝（不重试）: {error}")
             return "rejected"
+        if is_send_timeout(error):
+            # 超时后降级重发会把整份内容再发一遍，按已送达处理
+            if logger_obj:
+                logger_obj.warning(f"{label}等待响应超时，按已送达处理: {error}")
+            return "ok"
         if attempt + 1 < attempts:
             if logger_obj:
                 logger_obj.warning(

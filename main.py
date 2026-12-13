@@ -34,9 +34,13 @@ from .modules.bilibili import (
     REG_BILI_LIVE,
     REG_BILI_DYNAMIC,
     REG_BILI_SPACE,
+    REG_BILI_BANGUMI,
+    extract_bili_video_id,
     parse_av,
     parse_b23,
+    resolve_bili_short_link,
     parse_video,
+    parse_page_number,
     estimate_size_with_plan,
     probe_quality_plan,
     init_bili_module,
@@ -55,7 +59,9 @@ from .modules.douyin import (
     get_effective_douyin_cookie,
     format_douyin_failure_message,
 )
+from .modules.douyin.utils.url import JINGXUAN_URL_RE
 from .modules.xiaohongshu import (
+    NOTE_ID_RE,
     XiaohongshuParser,
     XiaohongshuDownloader,
 )
@@ -427,6 +433,7 @@ class videoAnalysis(Star):
             (REG_BILI_LIVE, "直播间"),
             (REG_BILI_DYNAMIC, "动态"),
             (REG_BILI_SPACE, "个人空间"),
+            (REG_BILI_BANGUMI, "番剧/影视"),
         ]:
             if pattern.search(url):
                 if not self.enable_emoji_reaction:
@@ -471,18 +478,17 @@ class videoAnalysis(Star):
         download_attempts = 0  # 总下载尝试次数
 
         # 步骤 1：预解析视频信息
-        bvid_match = REG_BV.search(url)
-        av_match = REG_AV.search(url)
+        video_id = extract_bili_video_id(url)
         short_url_match = REG_B23.search(url)
+        page = parse_page_number(url) or 1
 
         video_info = None
         try:
             if short_url_match:
-                video_info = await parse_b23(short_url_match.group(0))
-            elif bvid_match:
-                video_info = await parse_video(bvid_match.group(0))
-            elif av_match:
-                video_info = await parse_av(av_match.group(0))
+                video_info = await parse_b23(url)
+            elif video_id:
+                parser = parse_av if REG_AV.fullmatch(video_id) else parse_video
+                video_info = await parser(video_id, page)
         except UnsupportedBiliLinkError as e:
             if not self.enable_emoji_reaction:
                 yield event.plain_result(str(e))
@@ -671,7 +677,7 @@ class videoAnalysis(Star):
             try:
                 await self.media_cache.put(
                     "bilibili",
-                    video_info.bvid,
+                    video_info.unique_id,
                     {
                         "title": video_title,
                         "duration": video_duration,
@@ -1660,28 +1666,38 @@ async def auto_parse_dispatcher(
 
     # --- 1. 检查 Bilibili 链接 ---
     if "bilibili" in _enabled_platforms:
+        query = r"(?:\?[A-Za-z0-9_~!$&*+=%./:;?@#-]+)?"
         match_bili = re.search(
-            r"(https?://b23\.tv/[\w]+|"
-            r"https?://bili2233\.cn/[\w]+|"
-            r"(?<![A-Za-z0-9])(?:BV1\w{9}|av\d+)(?![A-Za-z0-9])|"
-            r"https?://(?:live|t|space|www|m)\.bilibili\.com/[\w/]+)",
+            r"(?:https?://(?:b23\.tv|bili2233\.cn)/[A-Za-z0-9_]+"
+            r"|https?://(?:(?:live|t|space|www|m)\.)?bilibili\.com/[A-Za-z0-9_/-]+"
+            r"|(?<![A-Za-z0-9])(?:BV1\w{9}|av\d+)(?![A-Za-z0-9]))"
+            + query,
             match_text,
         )
         if match_bili:
-            url = match_bili.group(1)
+            url = match_bili.group().rstrip(".")
+            should_throttle = not _throttle_whitelisted and not self._is_admin_event(event)
+            if should_throttle and not await self._check_group_level_requirement(event):
+                await self._set_emoji(event, 179)
+                return
+
+            if REG_B23.search(url):
+                url = await resolve_bili_short_link(url) or url
+
+            if REG_BILI_BANGUMI.search(url):
+                async for response in self._handle_bili_parsing(event, url):
+                    yield response
+                return
 
             # bvid/av 可能位于 query 参数中
-            if not (REG_BV.search(url) or REG_AV.search(url) or REG_B23.search(url)):
+            if not (extract_bili_video_id(url) or REG_B23.search(url)):
                 _fallback_id = REG_BV.search(match_text) or REG_AV.search(match_text)
                 if _fallback_id:
                     url = _fallback_id.group(0)
                     logger.info(f"从消息中提取到 B站视频号：{url}")
 
             parse_guard_key = None
-            if not _throttle_whitelisted and not self._is_admin_event(event):
-                if not await self._check_group_level_requirement(event):
-                    await self._set_emoji(event, 179)
-                    return
+            if should_throttle:
                 allowed, parse_guard_key = await self._try_acquire_parse_slot(
                     event, "B站"
                 )
@@ -1769,18 +1785,20 @@ async def auto_parse_dispatcher(
 
     # --- 3. 检查 小红书 链接 ---
     if "xiaohongshu" in _enabled_platforms:
-        _XHS_RE = r"[a-zA-Z0-9\-_/]+(?:\?[^\s<>\"'()]*)?"
+        suffix = r"/?(?:\?[^\s<>\x22'()\[\]\u3002\uff0c\uff1b\uff01\uff1f]*)?"
         match_xhs = re.search(
-            r"(https?://xhslink\.(?:com|cn)/" + _XHS_RE + r")", match_text
+            r"https?://xhslink\.(?:com|cn)/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*"
+            + suffix,
+            match_text,
         ) or re.search(
-            r"(https?://(?:www\.)?(?:xiaohongshu|rednote)\.com/(?:explore|discovery/item)/"
-            + _XHS_RE
-            + r")",
+            r"https?://(?:www\.)?(?:xiaohongshu|rednote)\.com"
+            + NOTE_ID_RE.pattern
+            + suffix,
             match_text,
         )
 
         if match_xhs:
-            url = match_xhs.group(1)
+            url = match_xhs.group()
             logger.info(f"成功匹配到小红书链接：{url}")
 
             parse_guard_key = None
@@ -1823,6 +1841,11 @@ async def auto_parse_dispatcher(
                 match_text,
             )
             or re.search(
+                r"(https?://jx\.douyin\.com/[a-zA-Z0-9\-\/_]+)",
+                match_text,
+            )
+            or JINGXUAN_URL_RE.search(match_text)
+            or re.search(
                 r"(https?://(?:www\.)?douyin\.com/(?:discover|user)/?\S*modal_id=\d+)",
                 match_text,
             )
@@ -1839,7 +1862,7 @@ async def auto_parse_dispatcher(
                 cookie_from_file=self._douyin_cookie_from_file,
             )
 
-            url = match_douyin.group(1)
+            url = match_douyin.group()
             logger.info(f"成功匹配到抖音链接：{url}")
 
             parse_guard_key = None

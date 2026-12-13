@@ -3,6 +3,11 @@ import re
 import httpx
 
 
+JINGXUAN_URL_RE = re.compile(
+    r"https?://jingxuan\.douyin\.com/m/(?:video|note|slides)/(?P<aweme_id>[0-9]+)"
+)
+
+
 class AwemeIdFetcher:
     _DOUYIN_VIDEO_URL_PATTERN = re.compile(r"video/([^/?]*)")
     _DOUYIN_VIDEO_URL_PATTERN_NEW = re.compile(r"[?&]vid=(\d+)")
@@ -14,6 +19,9 @@ class AwemeIdFetcher:
     async def get_aweme_id(cls, url: str) -> str:
         if not isinstance(url, str):
             raise TypeError("参数必须是字符串类型")
+
+        if match := JINGXUAN_URL_RE.match(url):
+            return match.group("aweme_id")
 
         transport = httpx.AsyncHTTPTransport(retries=3)
         async with httpx.AsyncClient(transport=transport, timeout=10) as client:

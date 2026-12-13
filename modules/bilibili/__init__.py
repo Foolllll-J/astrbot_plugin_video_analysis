@@ -1,11 +1,19 @@
 from .process import process_bili_video
-from .constants import REG_B23, REG_BILI_LIVE, REG_BILI_DYNAMIC, REG_BILI_SPACE
+from .constants import (
+    REG_B23,
+    REG_BILI_LIVE,
+    REG_BILI_DYNAMIC,
+    REG_BILI_SPACE,
+    REG_BILI_BANGUMI,
+)
 from .parser import (
     REG_BV,
     REG_AV,
     av2bv,
+    extract_bili_video_id,
     parse_av,
     parse_b23,
+    resolve_bili_short_link,
     parse_video,
     UnsupportedBiliLinkError,
 )
@@ -21,6 +29,7 @@ from .utils import (
     BiliNetworkError,
     BiliBusinessError,
     BiliRiskControlError,
+    parse_page_number,
 )
 from .download import probe_quality_plan, _best_qn, _same_tier, QN_PEERS
 from ..download_io import DownloadLimitExceeded, SizePrecheckExceeded
@@ -31,12 +40,16 @@ __all__ = [
     "REG_BILI_LIVE",
     "REG_BILI_DYNAMIC",
     "REG_BILI_SPACE",
+    "REG_BILI_BANGUMI",
     "REG_BV",
     "REG_AV",
     "av2bv",
+    "extract_bili_video_id",
     "parse_av",
     "parse_b23",
+    "resolve_bili_short_link",
     "parse_video",
+    "parse_page_number",
     "estimate_size",
     "estimate_size_with_plan",
     "probe_quality_plan",

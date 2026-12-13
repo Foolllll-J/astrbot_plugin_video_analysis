@@ -3,12 +3,13 @@ import base64
 import hashlib
 import json
 import os
+import re
 import tempfile
 import time
 from io import BytesIO
 from pathlib import Path
 from typing import NamedTuple, Optional
-from urllib.parse import unquote, urlencode
+from urllib.parse import parse_qs, unquote, urlencode
 
 import aiofiles
 import aiohttp
@@ -32,6 +33,20 @@ from ..download_io import LoopLocalLock, remove_quietly
 
 COOKIE_FILE: str | None = None
 COOKIE_VALID: bool | None = None
+
+# 分享文本常把 & 转义成 HTML 实体，需还原后再解析 query
+_HTML_AMP_ENTITY_RE = re.compile(r"&(?:amp|#0*38|#x0*26);", re.I)
+
+
+def parse_page_number(url: str) -> int | None:
+    text = _HTML_AMP_ENTITY_RE.sub("&", str(url or ""))
+    query = text.split("#", 1)[0].partition("?")[2]
+    try:
+        page = int((parse_qs(query).get("p") or [""])[0])
+    except ValueError:
+        return None
+    return page if page >= 1 else None
+
 
 # 登录成功后需保存的 Cookie 字段（来自轮询跳转 url 参数或 Set-Cookie）
 LOGIN_COOKIE_KEYS = {

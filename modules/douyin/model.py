@@ -28,6 +28,8 @@ class DouyinParseResult:
     cover_url: str = ""
     source: str = ""
     error: str = ""
+    # 作品级不可用（已删除/仅作者可见）：换任何策略都是同一结论，不必继续尝试
+    terminal: bool = False
     raw_data: Any = None  # 完整原始响应，供下载复用
 
 
@@ -54,7 +56,7 @@ def _is_bytevc2(tier: dict) -> bool:
     return str(tier.get("is_bytevc1", "")).strip().lower() == "2"
 
 
-def _clean_video_url(url: str) -> str | None:
+def _clean_video_url(url: str, *, normalize_playwm: bool = True) -> str | None:
     if not url or not isinstance(url, str):
         return None
     if not url.startswith("http"):
@@ -67,11 +69,14 @@ def _clean_video_url(url: str) -> str | None:
         vid = after.split("&", 1)[0]
         if vid.startswith("http"):
             return None
-    return url.replace("playwm", "play")
+    return url.replace("playwm", "play") if normalize_playwm else url
 
 
 def _extract_urls_from_addr(
-    play_addr: dict | None, *, include_uri_fallback: bool = True
+    play_addr: dict | None,
+    *,
+    include_uri_fallback: bool = True,
+    normalize_playwm: bool = True,
 ) -> list[str]:
     """从 play_addr 提取所有候选 URL，含 url_list/urlList 两种 key + uri 兜底。"""
     if not isinstance(play_addr, dict):
@@ -81,20 +86,21 @@ def _extract_urls_from_addr(
         raw = play_addr.get(key)
         if isinstance(raw, list):
             for u in raw:
-                cleaned = _clean_video_url(u)
+                cleaned = _clean_video_url(u, normalize_playwm=normalize_playwm)
                 if cleaned and cleaned not in urls:
                     urls.append(cleaned)
     if not include_uri_fallback:
         return urls
 
-    # 始终追加 URI 兜底（即使 url_list 非空也加）
     uri = play_addr.get("uri")
-    if uri:
-        fallback = (
-            f"https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio=720p&line=0"
-        )
-        if fallback not in urls:
-            urls.append(fallback)
+    if isinstance(uri, str) and uri and not uri.startswith(("http://", "https://")):
+        for line in (0, 1, 2):
+            fallback = (
+                f"https://aweme.snssdk.com/aweme/v1/play/"
+                f"?video_id={uri}&ratio=720p&line={line}"
+            )
+            if fallback not in urls:
+                urls.append(fallback)
     return urls
 
 
@@ -102,7 +108,7 @@ def _extract_quality_urls(video: dict) -> list[str]:
     """按视频质量提取所有候选地址，跳过 ByteVC2。"""
     bit_rates = video.get("bit_rate") or []
     if not isinstance(bit_rates, list):
-        return []
+        bit_rates = []
 
     quality_candidates = [
         (item.get("play_addr"), item.get("bit_rate", 0))
@@ -136,7 +142,57 @@ def _extract_quality_urls(video: dict) -> list[str]:
         for url in _extract_urls_from_addr(addr):
             if url not in urls:
                 urls.append(url)
+    for url in _extract_urls_from_addr(
+        video.get("download_addr"),
+        include_uri_fallback=False,
+        normalize_playwm=False,
+    ):
+        if url not in urls:
+            urls.append(url)
     return urls
+
+
+def _first_image_url(node) -> str | None:
+    """从 str / url_list / 含 url_list 的对象中取一个可用图片地址。"""
+    if isinstance(node, str):
+        return node if node.startswith("http") else None
+    if isinstance(node, list):
+        for url in reversed(node):
+            if isinstance(url, str) and url.startswith("http"):
+                return url
+        return None
+    if isinstance(node, dict):
+        for key in ("url_list", "urlList", "url"):
+            got = _first_image_url(node.get(key))
+            if got:
+                return got
+    return None
+
+
+def _extract_image_url(item: dict) -> str | None:
+    """图集条目的静态图：优先自身 url_list，缺失时退回 clip 封面。"""
+    got = _first_image_url(item)
+    if got:
+        return got
+    video = item.get("video")
+    if isinstance(video, dict):
+        for key in ("cover", "origin_cover", "dynamic_cover"):
+            got = _first_image_url(video.get(key))
+            if got:
+                return got
+    return None
+
+
+def _flag_on(value) -> bool:
+    """把 0/1、bool、"0"/"false" 这类字段统一成布尔。"""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    try:
+        return int(value) != 0
+    except (TypeError, ValueError):
+        return str(value).strip().lower() in {"true", "yes"}
 
 
 def parse_aweme_detail(
@@ -147,6 +203,18 @@ def parse_aweme_detail(
             success=False, error="aweme_detail 为空", source=source
         )
 
+    status = aweme_detail.get("status")
+    if isinstance(status, dict) and (
+        _flag_on(status.get("is_delete")) or _flag_on(status.get("private_status"))
+    ):
+        return DouyinParseResult(
+            success=False,
+            error="作品已删除或仅作者可见",
+            aweme_id=aweme_id,
+            source=source,
+            terminal=True,
+        )
+
     media_type = "unknown"
     media_items: list[dict] = []
 
@@ -154,19 +222,19 @@ def parse_aweme_detail(
         media_type = "image"
         has_video_segment = False
         for item in aweme_detail["images"]:
-            if item.get("video"):
+            if not isinstance(item, dict):
+                continue
+            video = item.get("video")
+            play_addr = video.get("play_addr") if isinstance(video, dict) else None
+            still = _extract_image_url(item)
+            urls = _extract_urls_from_addr(play_addr, include_uri_fallback=not still)
+            if urls and still:
+                urls = _extract_urls_from_addr(play_addr)
+            if urls:
                 has_video_segment = True
-                urls = _extract_urls_from_addr(item["video"].get("play_addr"))
-                if urls:
-                    media_items.append({"urls": urls, "type": "video"})
-            else:
-                for key in ("url_list", "urlList"):
-                    raw = item.get(key)
-                    if isinstance(raw, list) and raw:
-                        img_url = raw[-1]
-                        if isinstance(img_url, str) and img_url.startswith("http"):
-                            media_items.append({"urls": [img_url], "type": "image"})
-                        break
+                media_items.append({"urls": urls, "type": "video"})
+            elif still:
+                media_items.append({"urls": [still], "type": "image"})
         if has_video_segment:
             media_type = "multi_video"
     elif aweme_detail.get("image_post_info"):
@@ -198,7 +266,9 @@ def parse_aweme_detail(
     if video_data:
         duration_ms = video_data.get("duration", 0) or 0
         duration = duration_ms / 1000 if duration_ms else 0
-        video_bit_rate = video_data.get("bit_rate", [])
+        rates = video_data.get("bit_rate")
+        if isinstance(rates, list):
+            video_bit_rate = [rate for rate in rates if isinstance(rate, dict)]
 
     desc = aweme_detail.get("desc", "")
     author = aweme_detail.get("author", {}).get("nickname", "N/A")

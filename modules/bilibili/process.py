@@ -4,8 +4,15 @@ import re
 
 from astrbot.api import logger
 
-from .constants import REG_B23, REG_BV, REG_AV
-from .parser import parse_av, parse_b23, parse_video, UnsupportedBiliLinkError
+from .constants import REG_B23, REG_AV
+from .parser import (
+    extract_bili_video_id,
+    parse_av,
+    parse_b23,
+    parse_video,
+    UnsupportedBiliLinkError,
+)
+from .utils import parse_page_number
 from .download import (
     download_video_with_login,
     download_video_no_login,
@@ -43,14 +50,14 @@ async def process_bili_video(
 ) -> dict:
     logger.debug(f"开始处理 B站 链接: {url}")
 
+    page = parse_page_number(url) or 1
     video_info = None
     try:
         if REG_B23.search(url):
-            video_info = await parse_b23(REG_B23.search(url).group())
-        elif REG_BV.search(url):
-            video_info = await parse_video(REG_BV.search(url).group())
-        elif REG_AV.search(url):
-            video_info = await parse_av(REG_AV.search(url).group())
+            video_info = await parse_b23(url)
+        elif video_id := extract_bili_video_id(url):
+            parser = parse_av if REG_AV.fullmatch(video_id) else parse_video
+            video_info = await parser(video_id, page)
         else:
             logger.warning("不支持的链接格式")
             return {"error": "不支持的链接格式"}
@@ -69,11 +76,16 @@ async def process_bili_video(
     stats = video_info.stats
     title = video_info.title
     owner_name = video_info.owner_name
+    page = video_info.page
 
     if download_dir is None:
         download_dir = "data/plugins/astrbot_plugin_video_analysis/downloads/bilibili"
 
-    base = _make_base_name(owner_name, title, bvid) if (title or owner_name) else bvid
+    base = (
+        _make_base_name(owner_name, title, video_info.unique_id)
+        if (title or owner_name)
+        else video_info.unique_id
+    )
     cached_file = os.path.join(download_dir, f"{base}.mp4")
     if os.path.exists(cached_file):
         logger.info(f"本地已存在视频文件：{cached_file}，跳过下载")
@@ -85,6 +97,7 @@ async def process_bili_video(
             "stats": stats,
             "bvid": bvid,
             "cid": cid,
+            "page": page,
             "view_count": stats["view"],
             "like_count": stats["like"],
             "danmaku_count": stats["danmaku"],
@@ -106,6 +119,7 @@ async def process_bili_video(
                     owner_name=owner_name,
                     max_size_mb=max_size_mb,
                     duration=video_info.duration,
+                    page=page,
                 )
             except _SIZE_EXCEPTIONS:
                 # 取消 / 超限异常交给上层降档，不作普通失败处理
@@ -123,6 +137,7 @@ async def process_bili_video(
                         owner_name=owner_name,
                         max_size_mb=max_size_mb,
                         duration=video_info.duration,
+                        page=page,
                     )
                     logger.debug(f"360p 降级下载成功: {filename}")
                 except _SIZE_EXCEPTIONS:
@@ -142,6 +157,7 @@ async def process_bili_video(
                     owner_name=owner_name,
                     max_size_mb=max_size_mb,
                     duration=video_info.duration,
+                    page=page,
                 )
             except _SIZE_EXCEPTIONS:
                 raise
@@ -166,4 +182,5 @@ async def process_bili_video(
         "favorite_count": stats["favorite"],
         "bvid": bvid,
         "cid": cid,
+        "page": page,
     }

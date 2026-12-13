@@ -29,6 +29,7 @@ from .strategies.mobile_api import MobileApiStrategy, set_device_cache_dir
 from .strategies.anonymous_web import AnonymousWebStrategy
 from .identity import get_douyin_identity
 from .utils.cookie import extract_and_format_cookies
+from .utils.url import JINGXUAN_URL_RE
 
 
 _COOKIE_FILE_PATH: str | None = None
@@ -139,14 +140,15 @@ class DouyinParser:
             return False
 
     async def parse(self, url: str) -> DouyinParseResult:
-        if await self._check_live_url(url):
-            return DouyinParseResult(
-                success=False, error="该链接为抖音直播间，暂不支持下载"
-            )
-        if await self._check_user_url(url):
-            return DouyinParseResult(
-                success=False, error="该链接为抖音用户主页，暂不支持下载"
-            )
+        if not JINGXUAN_URL_RE.match(url):
+            if await self._check_live_url(url):
+                return DouyinParseResult(
+                    success=False, error="该链接为抖音直播间，暂不支持下载"
+                )
+            if await self._check_user_url(url):
+                return DouyinParseResult(
+                    success=False, error="该链接为抖音用户主页，暂不支持下载"
+                )
 
         params = StrategyParams(url=url, cookie=self._cookie, api_url=self._api_url)
 
@@ -157,6 +159,9 @@ class DouyinParser:
                     logger.debug(f"抖音解析成功: strategy={strategy.name}")
                     return result
                 logger.debug(f"抖音解析 {strategy.name} 失败: {result.error}")
+                if result.terminal:
+                    logger.debug(f"抖音解析提前终止: {result.error}")
+                    return result
             except Exception as e:
                 logger.debug(f"抖音解析 {strategy.name} 异常，继续尝试后续策略: {e}")
 

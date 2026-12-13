@@ -89,7 +89,7 @@ ESTIMATED_BITRATES_MBPS = {
     16: 0.25,  # 360P
 }
 
-REG_B23 = re.compile(r"(b23\.tv|bili2233\.cn)\/[\w]+")
+REG_B23 = re.compile(r"^(?:https?://)?(?P<short>(?:b23\.tv|bili2233\.cn)/[A-Za-z0-9_]+)")
 REG_BV = re.compile(r"(?<![A-Za-z0-9])BV1\w{9}(?![A-Za-z0-9])")
 REG_AV = re.compile(r"(?<![A-Za-z0-9])av\d+(?![A-Za-z0-9])", re.I)
 REG_BILI_LIVE = re.compile(r"(?:^https?://)?(?:m\.)?live\.bilibili\.com(?:/|$)", re.I)
@@ -106,6 +106,11 @@ REG_BILI_SPACE = re.compile(
     r"space\.bilibili\.com/\d+|"
     r"m\.bilibili\.com/space/\d+"
     r")(?:[/?#]|$)",
+    re.I,
+)
+REG_BILI_BANGUMI = re.compile(
+    r"^(?:https?://)?(?:www\.|m\.)?bilibili\.com/"
+    r"(?:bangumi/play/(?:ep|ss)\d+|bangumi/media/md\d+)(?:[/?#]|$)",
     re.I,
 )
 

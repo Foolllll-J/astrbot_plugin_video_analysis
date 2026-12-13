@@ -4,6 +4,7 @@ import re
 import shutil
 import time
 from typing import Optional
+from urllib.parse import urlparse
 
 import aiofiles
 import httpx
@@ -11,6 +12,7 @@ import httpx
 from astrbot.api import logger
 
 from .constants import PLAYURL_API, PLAYURL_WBI_API
+from .model import page_unique_id
 from .utils import (
     load_cookies,
     get_buvid,
@@ -155,6 +157,33 @@ async def _get_playurl(
                 raise BiliRiskControlError(f"播放地址接口 WBI 回退失败: {e}") from first
 
 
+BLOCKED_PCDN_DOMAINS = (
+    "mcdn.bilivideo.com",
+    "mcdn.bilivideo.cn",
+    "szbdyd.com",
+    "mountaintoys.cn",
+    "nexusedgeio.com",
+    "ahdohpiechei.com",
+)
+
+
+def _is_pcdn_url(url: str) -> bool:
+    if not url:
+        return False
+    host = (urlparse(url).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in BLOCKED_PCDN_DOMAINS)
+
+
+def _upgrade_bili_scheme(url: str) -> str:
+    parts = urlparse(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme == "http" and (
+        host == "bilivideo.com" or host.endswith(".bilivideo.com")
+    ):
+        return parts._replace(scheme="https").geturl()
+    return url
+
+
 def _collect_urls(base_url: str | None, backup_list: list[str] | None) -> list[str]:
     urls: list[str] = []
     for bu in backup_list or []:
@@ -162,8 +191,9 @@ def _collect_urls(base_url: str | None, backup_list: list[str] | None) -> list[s
             urls.append(str(bu))
     if base_url:
         urls.append(str(base_url))
-    seen: set[str] = set()
-    return [u for u in urls if not (u in seen or seen.add(u))]
+    upgraded = list(dict.fromkeys(_upgrade_bili_scheme(url) for url in urls))
+    filtered = [url for url in upgraded if not _is_pcdn_url(url)]
+    return filtered or upgraded
 
 
 # 同级档位映射：112(1080P+) 与 116(1080P60) 码率相近，视为同级互备
@@ -186,24 +216,60 @@ def _best_qn(accept_quality: list[int], target_qn: int) -> int:
     return max(candidates) if candidates else min(accept_quality)
 
 
-def _has_avc(dash_videos: list[dict]) -> bool:
-    return any(str(v.get("codecs", "")).startswith("avc1") for v in dash_videos)
+_HDR_DOLBY_QUALITIES = {125, 126}
+
+
+def _is_dolby_or_hdr(stream: dict) -> bool:
+    if stream.get("id") in _HDR_DOLBY_QUALITIES:
+        return True
+    dolby = stream.get("dolby")
+    if isinstance(dolby, dict):
+        try:
+            if int(dolby.get("type") or 0) != 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    for key in ("dolby_type", "hdr_type"):
+        try:
+            if int(stream.get(key) or 0) != 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _compatible_dash_streams(streams: list[dict]) -> list[dict]:
+    return [stream for stream in streams if not _is_dolby_or_hdr(stream)] or streams
+
+
+def _probe_dash_options(data: dict) -> tuple[list[int], list[dict]]:
+    streams = (data.get("dash") or {}).get("video") or []
+    usable = _compatible_dash_streams(streams)
+    stream_ids = {stream["id"] for stream in streams if stream.get("id") is not None}
+    usable_ids = {stream["id"] for stream in usable if stream.get("id") is not None}
+    accept = data.get("accept_quality") or sorted(usable_ids, reverse=True)
+    if usable_ids and usable is not streams:
+        excluded = (stream_ids - usable_ids) | _HDR_DOLBY_QUALITIES
+        accept = [qn for qn in accept if qn not in excluded]
+        accept = accept or sorted(usable_ids, reverse=True)
+    return accept, usable
 
 
 def _pick_dash_stream(
     streams: list[dict], target_qn: int, prefer_avc: bool = True
 ) -> dict | None:
+    usable = _compatible_dash_streams(streams)
     if prefer_avc:
-        avc = [s for s in streams if str(s.get("codecs", "")).startswith("avc1")]
+        avc = [s for s in usable if str(s.get("codecs", "")).startswith("avc1")]
         if avc:
             candidates = [s for s in avc if s["id"] <= target_qn]
             if candidates:
                 return max(candidates, key=lambda s: s["id"])
             return max(avc, key=lambda s: s["id"])
-    candidates = [s for s in streams if s["id"] <= target_qn]
+    candidates = [s for s in usable if s["id"] <= target_qn]
     if candidates:
         return max(candidates, key=lambda s: s["id"])
-    return max(streams, key=lambda s: s["id"]) if streams else None
+    return max(usable, key=lambda s: s["id"]) if usable else None
 
 
 def _pick_best_audio(audios: list[dict]) -> dict | None:
@@ -581,9 +647,15 @@ async def download_video(
     *,
     max_size_mb: Optional[float] = None,
     duration: float = 0,
+    page: int = 1,
 ) -> str:
     os.makedirs(download_dir, exist_ok=True)
-    base = _make_base_name(owner_name, title, bvid) if (title or owner_name) else bvid
+    unique_id = page_unique_id(bvid, page)
+    base = (
+        _make_base_name(owner_name, title, unique_id)
+        if (title or owner_name)
+        else unique_id
+    )
     output_path = os.path.join(download_dir, f"{base}.mp4")
     max_bytes = resolve_budget_limit(max_size_mb)
     budget = ByteBudget(max_bytes)
@@ -591,11 +663,7 @@ async def download_video(
     async with _new_download_client() as client:
         # Phase 1: PROBE — 探明可用画质
         probe_data = await _get_playurl(bvid, cid, qn=120, fnval=4048, cookies=cookies)
-        accept_qn = probe_data.get("accept_quality") or []
-        if not accept_qn:
-            accept_qn = [
-                v["id"] for v in (probe_data.get("dash") or {}).get("video") or []
-            ]
+        accept_qn, _ = _probe_dash_options(probe_data)
         target_qn = _best_qn(accept_qn, quality) if accept_qn else quality
         logger.debug(f"PROBE 结果: accept_quality={accept_qn}, target_qn={target_qn}")
 
@@ -640,10 +708,12 @@ async def download_video(
 
             videos = dash["video"]
             audios = dash.get("audio", [])
-            need_reencode = not _has_avc(videos)
             selected_video = _pick_dash_stream(videos, target_qn, prefer_avc=True)
             if not selected_video:
                 raise Exception("DASH 响应中无可用的视频流")
+            need_reencode = not str(selected_video.get("codecs", "")).startswith(
+                "avc1"
+            )
             selected_audio = _pick_best_audio(audios)
             if not selected_audio:
                 raise Exception("DASH 响应中无可用的音频流")
@@ -746,9 +816,8 @@ async def probe_quality_plan(bvid: str, cid: int, use_login: bool = False) -> di
         logger.warning(f"探测清晰度码率失败: {e}")
         return {"qualities": {}, "accept_quality": [], "audio_bandwidth": 0}
 
-    accept_quality = probe_data.get("accept_quality") or []
+    accept_quality, dash_videos = _probe_dash_options(probe_data)
     dash = probe_data.get("dash") or {}
-    dash_videos = dash.get("video") or []
     try:
         audio_bandwidth = max(
             (int(a.get("bandwidth") or 0) for a in (dash.get("audio") or [])),
@@ -789,6 +858,7 @@ async def download_video_with_login(
     *,
     max_size_mb: Optional[float] = None,
     duration: float = 0,
+    page: int = 1,
 ) -> str:
     cookies = await load_cookies()
     if not cookies:
@@ -803,6 +873,7 @@ async def download_video_with_login(
         owner_name=owner_name,
         max_size_mb=max_size_mb,
         duration=duration,
+        page=page,
     )
 
 
@@ -816,6 +887,7 @@ async def download_video_no_login(
     *,
     max_size_mb: Optional[float] = None,
     duration: float = 0,
+    page: int = 1,
 ) -> str:
     return await download_video(
         bvid=bvid,
@@ -827,4 +899,5 @@ async def download_video_no_login(
         owner_name=owner_name,
         max_size_mb=max_size_mb,
         duration=duration,
+        page=page,
     )

@@ -15,9 +15,12 @@ import httpx
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
-from .bilibili.constants import REG_AV, REG_B23, REG_BV
-from .bilibili.parser import av2bv
+from .bilibili.constants import REG_AV, REG_B23, REG_BILI_BANGUMI
+from .bilibili.model import page_unique_id
+from .bilibili.parser import av2bv, extract_bili_video_id, resolve_bili_short_link
+from .bilibili.utils import parse_page_number
 from .douyin.parser import send_douyin_with_title_forward
+from .xiaohongshu.parser import NOTE_ID_RE
 
 # 平台 → (文本发送者名, 媒体发送者名)
 SENDER_NAMES = {
@@ -64,12 +67,10 @@ async def forward_long_text(
 _DOUYIN_ID_RE = re.compile(
     r"modal_id=(\d+)|/(?:video|note|slides)/(\d+)|/share/(?:video|note|slides)/(\d+)"
 )
-_XHS_ID_RE = re.compile(r"/(?:explore|discovery/item)/([0-9a-zA-Z]+)")
 
 # 短链域名：需要一次轻量重定向解析才能拿到内容 ID
 _SHORT_HOSTS = {
-    "bilibili": ("b23.tv", "bili2233.cn"),
-    "douyin": ("v.douyin.com", "iesdouyin.com"),
+    "douyin": ("v.douyin.com", "iesdouyin.com", "jx.douyin.com"),
     "xhs": ("xhslink.com", "xhslink.cn"),
 }
 
@@ -84,28 +85,30 @@ def extract_content_id(url: str, platform: str) -> str | None:
     if not url:
         return None
     if platform == "bilibili":
-        if REG_B23.search(url):
-            return None  # 短链需先解析
-        m = REG_BV.search(url)
-        if m:
-            return m.group()
-        m = REG_AV.search(url)
-        if m:
-            return av2bv(m.group())
-        return None
+        if REG_B23.search(url) or REG_BILI_BANGUMI.search(url):
+            return None
+        video_id = extract_bili_video_id(url)
+        if not video_id:
+            return None
+        bvid = av2bv(video_id) if REG_AV.fullmatch(video_id) else video_id
+        page = parse_page_number(url) or 1
+        return page_unique_id(bvid, page) if bvid else None
     if platform == "douyin":
         m = _DOUYIN_ID_RE.search(url)
         if m:
             return next((g for g in m.groups() if g), None)
         return None
     if platform == "xhs":
-        m = _XHS_ID_RE.search(url)
+        m = NOTE_ID_RE.search(url)
         return m.group(1) if m else None
     return None
 
 
 async def resolve_short_link(url: str, platform: str) -> str | None:
     """短链重定向解析，返回最终 URL；失败返回 None。"""
+    if platform == "bilibili":
+        return await resolve_bili_short_link(url)
+
     hosts = _SHORT_HOSTS.get(platform) or ()
     if not any(h in (url or "").lower() for h in hosts):
         return None
