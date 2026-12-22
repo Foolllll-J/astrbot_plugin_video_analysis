@@ -22,8 +22,7 @@ from .utils import (
     BiliRiskControlError,
 )
 from ..download_io import (
-    BudgetTicket,
-    ByteBudget,
+    BudgetTicket,    ByteBudget,
     DownloadLimitExceeded,
     IncompleteDownloadError,
     SizePrecheckExceeded,
@@ -35,6 +34,7 @@ from ..download_io import (
     shield_cleanup,
     unique_temp_path,
 )
+from ..http_client import get_api_client
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -47,6 +47,7 @@ _DOWNLOAD_HEADERS = {
 }
 _DOWNLOAD_TIMEOUT = httpx.Timeout(300.0, connect=30.0)
 _PROBE_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+_PLAYURL_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 
 
 def _new_download_client() -> httpx.AsyncClient:
@@ -84,9 +85,16 @@ async def _playurl_once(
     api: str,
     params: dict,
     cookies: dict,
+    headers: dict,
 ) -> dict:
     try:
-        resp = await client.get(api, params=params, cookies=cookies)
+        resp = await client.get(
+            api,
+            params=params,
+            cookies=cookies,
+            headers=headers,
+            timeout=_PLAYURL_TIMEOUT,
+        )
     except httpx.HTTPError as e:
         raise BiliNetworkError(f"播放地址接口网络失败: {type(e).__name__}") from e
     if resp.status_code == 412:
@@ -138,23 +146,23 @@ async def _get_playurl(
         cookie_dict["buvid4"] = b_4
     headers = {"User-Agent": UA, "Referer": "https://www.bilibili.com/"}
 
-    async with httpx.AsyncClient(
-        headers=headers, timeout=httpx.Timeout(20.0, connect=10.0)
-    ) as client:
+    client = get_api_client()
+    try:
+        return await _playurl_once(client, PLAYURL_API, params, cookie_dict, headers)
+    except BiliRiskControlError as first:
+        # 只回退一次；网络错误与业务错误不触发签名回退。
+        logger.warning(f"播放地址接口触发风控，尝试 WBI 签名回退: {first}")
         try:
-            return await _playurl_once(client, PLAYURL_API, params, cookie_dict)
-        except BiliRiskControlError as first:
-            # 只回退一次；网络错误与业务错误不触发签名回退。
-            logger.warning(f"播放地址接口触发风控，尝试 WBI 签名回退: {first}")
-            try:
-                signed = await wbi_signed_params(params)
-                return await _playurl_once(client, PLAYURL_WBI_API, signed, cookie_dict)
-            except (
-                BiliRiskControlError,
-                BiliNetworkError,
-                BiliBusinessError,
-            ) as e:
-                raise BiliRiskControlError(f"播放地址接口 WBI 回退失败: {e}") from first
+            signed = await wbi_signed_params(params)
+            return await _playurl_once(
+                client, PLAYURL_WBI_API, signed, cookie_dict, headers
+            )
+        except (
+            BiliRiskControlError,
+            BiliNetworkError,
+            BiliBusinessError,
+        ) as e:
+            raise BiliRiskControlError(f"播放地址接口 WBI 回退失败: {e}") from first
 
 
 BLOCKED_PCDN_DOMAINS = (
@@ -555,6 +563,8 @@ async def _download_dash(
                 "1:a:0",
                 "-movflags",
                 "+faststart",
+                "-f",
+                "mp4",
                 "-y",
                 merge_temp,
             ]
@@ -573,6 +583,8 @@ async def _download_dash(
                 "1:a:0",
                 "-movflags",
                 "+faststart",
+                "-f",
+                "mp4",
                 "-y",
                 merge_temp,
             ]
@@ -596,8 +608,12 @@ async def _download_dash(
             raise
 
         if process.returncode != 0:
+            # 头部是版本与构建信息，真正报错在末尾
+            tail = "\n".join(
+                stderr_data.decode(errors="ignore").strip().splitlines()[-6:]
+            )
             raise Exception(
-                f"ffmpeg merge failed: {stderr_data.decode(errors='ignore')[:500]}"
+                f"ffmpeg merge failed (exit {process.returncode}): {tail}"
             )
         if not os.path.exists(merge_temp) or os.path.getsize(merge_temp) <= 0:
             raise Exception("ffmpeg 合并后文件未生成或为空")

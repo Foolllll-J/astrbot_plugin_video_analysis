@@ -13,7 +13,6 @@ import re
 from typing import Callable, Awaitable
 
 import aiofiles
-import httpx
 
 from astrbot.api import logger
 from astrbot.api.message_components import Node, Plain
@@ -30,6 +29,7 @@ from .strategies.anonymous_web import AnonymousWebStrategy
 from .identity import get_douyin_identity
 from .utils.cookie import extract_and_format_cookies
 from .utils.url import JINGXUAN_URL_RE
+from ..http_client import get_api_client
 
 
 _COOKIE_FILE_PATH: str | None = None
@@ -108,34 +108,36 @@ class DouyinParser:
     @staticmethod
     async def _check_live_url(url: str) -> bool:
         try:
-            async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
-                r = await client.get(
-                    url,
-                    headers={
-                        "User-Agent": (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36"
-                        )
-                    },
-                )
-                return bool(DouyinParser._LIVE_URL_RE.search(str(r.url)))
+            r = await get_api_client().get(
+                url,
+                timeout=10,
+                follow_redirects=True,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36"
+                    )
+                },
+            )
+            return bool(DouyinParser._LIVE_URL_RE.search(str(r.url)))
         except Exception:
             return False
 
     @staticmethod
     async def _check_user_url(url: str) -> bool:
         try:
-            async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
-                r = await client.get(
-                    url,
-                    headers={
-                        "User-Agent": (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36"
-                        )
-                    },
-                )
-                return bool(DouyinParser._USER_URL_RE.search(str(r.url)))
+            r = await get_api_client().get(
+                url,
+                timeout=10,
+                follow_redirects=True,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36"
+                    )
+                },
+            )
+            return bool(DouyinParser._USER_URL_RE.search(str(r.url)))
         except Exception:
             return False
 

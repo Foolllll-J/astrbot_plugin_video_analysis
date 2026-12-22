@@ -15,6 +15,7 @@ from typing import Any, List, Optional
 from datetime import datetime
 
 from .modules.download_io import DownloadLimitExceeded, SizePrecheckExceeded
+from .modules.http_client import close_http_clients
 from .modules.send_utils import (
     send_chain_with_retry,
     send_nodes_with_fallback,
@@ -214,6 +215,10 @@ class videoAnalysis(Star):
             await cancel_bili_login_tasks()
         except Exception as e:
             logger.warning(f"取消 B站登录任务失败: {e}")
+        try:
+            await close_http_clients()
+        except Exception as e:
+            logger.warning(f"关闭共享 HTTP 客户端失败: {e}")
 
     def _build_parse_throttle_key(self, event: AstrMessageEvent):
         """限频作用域固定为群聊成员：group_id + sender_id"""

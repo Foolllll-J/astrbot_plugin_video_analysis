@@ -30,6 +30,7 @@ from .constants import (
     WBI_KEY_TTL_SECONDS,
 )
 from ..download_io import LoopLocalLock, remove_quietly
+from ..http_client import get_aiohttp_session
 
 COOKIE_FILE: str | None = None
 COOKIE_VALID: bool | None = None
@@ -126,15 +127,14 @@ async def get_wbi_mixin_key() -> str:
         headers = dict(DEFAULT_HEADERS)
         headers["Accept"] = "application/json, text/plain, */*"
         try:
-            async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=15)
-            ) as session:
-                async with session.get(NAV_API, headers=headers) as resp:
-                    if resp.status == 412:
-                        raise BiliRiskControlError("nav 接口 HTTP 412")
-                    if resp.status >= 400:
-                        raise BiliNetworkError(f"nav 接口 HTTP {resp.status}")
-                    payload = await resp.json(content_type=None)
+            async with get_aiohttp_session().get(
+                NAV_API, headers=headers, timeout=aiohttp.ClientTimeout(total=15)
+            ) as resp:
+                if resp.status == 412:
+                    raise BiliRiskControlError("nav 接口 HTTP 412")
+                if resp.status >= 400:
+                    raise BiliNetworkError(f"nav 接口 HTTP {resp.status}")
+                payload = await resp.json(content_type=None)
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             raise BiliNetworkError(f"获取 WBI 密钥网络失败: {type(e).__name__}") from e
         if not isinstance(payload, dict):
@@ -182,9 +182,10 @@ async def get_buvid() -> tuple[str, str]:
         return _BUVID_CACHE
     try:
         timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(BUVID_API, headers=DEFAULT_HEADERS) as response:
-                data = await response.json()
+        async with get_aiohttp_session().get(
+            BUVID_API, headers=DEFAULT_HEADERS, timeout=timeout
+        ) as response:
+            data = await response.json()
         b_3 = str(data.get("data", {}).get("b_3", ""))
         b_4 = str(data.get("data", {}).get("b_4", ""))
         if b_3 and b_4:
@@ -276,28 +277,34 @@ async def bili_request(url: str, return_json: bool = True, cookies: dict | None 
         return {"code": -400, "message": "Invalid URL"}
     try:
         timeout = aiohttp.ClientTimeout(total=30)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(
-                url, headers=DEFAULT_HEADERS, cookies=cookies or None
-            ) as response:
-                response.raise_for_status()
-                if return_json:
-                    data = await response.json()
-                    if not isinstance(data, dict):
-                        return {"code": -400, "message": "Invalid JSON format"}
-                    return data
-                return await response.read()
+        async with get_aiohttp_session().get(
+            url,
+            headers=DEFAULT_HEADERS,
+            cookies=cookies or None,
+            timeout=timeout,
+        ) as response:
+            response.raise_for_status()
+            if return_json:
+                data = await response.json()
+                if not isinstance(data, dict):
+                    return {"code": -400, "message": "Invalid JSON format"}
+                return data
+            return await response.read()
     except aiohttp.ClientError as e:
         return {"code": -400, "message": f"Network error: {str(e)}"}
     except asyncio.TimeoutError:
         return {"code": -400, "message": "Request timeout"}
 
 
-async def _view_once(session, url: str, params, headers: dict, cookies) -> dict:
+async def _view_once(session, url: str, params, headers: dict, cookies, timeout) -> dict:
     """单次视频信息请求，按网络/业务/风控分类。"""
     try:
         async with session.get(
-            url, params=params, headers=headers, cookies=cookies or None
+            url,
+            params=params,
+            headers=headers,
+            cookies=cookies or None,
+            timeout=timeout,
         ) as resp:
             if resp.status == 412:
                 raise BiliRiskControlError(f"视频信息接口 HTTP 412: {url}")
@@ -324,22 +331,21 @@ async def fetch_video_info(
     api_url = API_BY_BVID.format(bvid) if bvid else API_BY_AID.format(aid)
     headers = dict(DEFAULT_HEADERS)
     headers["Accept"] = "application/json, text/plain, */*"
+    timeout = aiohttp.ClientTimeout(total=15)
     try:
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=15)
-        ) as session:
+        session = get_aiohttp_session()
+        try:
+            return await _view_once(session, api_url, None, headers, cookies, timeout)
+        except BiliRiskControlError as first:
+            logger.warning(f"视频信息接口触发风控，尝试 WBI 签名回退: {first}")
             try:
-                return await _view_once(session, api_url, None, headers, cookies)
-            except BiliRiskControlError as first:
-                logger.warning(f"视频信息接口触发风控，尝试 WBI 签名回退: {first}")
-                try:
-                    signed = await wbi_signed_params(params)
-                    return await _view_once(
-                        session, VIEW_WBI_API, signed, headers, cookies
-                    )
-                except (BiliRiskControlError, BiliNetworkError, BiliBusinessError) as e:
-                    logger.warning(f"视频信息接口 WBI 回退失败: {e}")
-                    return {"code": -412, "message": f"WBI 回退失败: {e}"}
+                signed = await wbi_signed_params(params)
+                return await _view_once(
+                    session, VIEW_WBI_API, signed, headers, cookies, timeout
+                )
+            except (BiliRiskControlError, BiliNetworkError, BiliBusinessError) as e:
+                logger.warning(f"视频信息接口 WBI 回退失败: {e}")
+                return {"code": -412, "message": f"WBI 回退失败: {e}"}
     except BiliNetworkError as e:
         return {"code": -400, "message": str(e)}
     except BiliBusinessError as e:
@@ -431,12 +437,13 @@ async def _validate_cookie_remote(cookies: dict) -> Optional[bool]:
     headers = dict(COOKIE_CHECK_HEADERS)
     headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
     try:
-        async with aiohttp.ClientSession() as session:
-            timeout = aiohttp.ClientTimeout(total=10)
-            async with session.get(url, headers=headers, timeout=timeout) as resp:
-                if resp.status >= 500:
-                    return None
-                data = await resp.json(content_type=None)
+        timeout = aiohttp.ClientTimeout(total=10)
+        async with get_aiohttp_session().get(
+            url, headers=headers, timeout=timeout
+        ) as resp:
+            if resp.status >= 500:
+                return None
+            data = await resp.json(content_type=None)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         return None
     if not isinstance(data, dict):

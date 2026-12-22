@@ -15,6 +15,7 @@ from .constants import (
     REG_BILI_BANGUMI,
 )
 from .model import BiliVideoInfo
+from ..http_client import get_aiohttp_session
 from .utils import (
     fetch_video_info,
     format_number,
@@ -146,13 +147,17 @@ async def resolve_bili_short_link(url: str) -> str | None:
 
     try:
         timeout = aiohttp.ClientTimeout(total=8)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            short_url = f"https://{match.group('short')}"
-            async with session.head(short_url, allow_redirects=True) as response:
+        session = get_aiohttp_session()
+        short_url = f"https://{match.group('short')}"
+        async with session.head(
+            short_url, allow_redirects=True, timeout=timeout
+        ) as response:
+            real_url = str(response.url)
+        if REG_B23.search(real_url):
+            async with session.get(
+                short_url, allow_redirects=True, timeout=timeout
+            ) as response:
                 real_url = str(response.url)
-            if REG_B23.search(real_url):
-                async with session.get(short_url, allow_redirects=True) as response:
-                    real_url = str(response.url)
     except (aiohttp.ClientError, TimeoutError) as e:
         logger.warning(f"B23 短链解析网络错误: {e}")
         return None

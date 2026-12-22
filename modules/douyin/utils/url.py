@@ -1,6 +1,6 @@
 import re
 
-import httpx
+from ...http_client import get_api_client
 
 
 JINGXUAN_URL_RE = re.compile(
@@ -23,21 +23,19 @@ class AwemeIdFetcher:
         if match := JINGXUAN_URL_RE.match(url):
             return match.group("aweme_id")
 
-        transport = httpx.AsyncHTTPTransport(retries=3)
-        async with httpx.AsyncClient(transport=transport, timeout=10) as client:
-            response = await client.get(url, follow_redirects=True)
-            response.raise_for_status()
-            response_url = str(response.url)
+        response = await get_api_client().get(url, follow_redirects=True, timeout=10)
+        response.raise_for_status()
+        response_url = str(response.url)
 
-            for pattern in [
-                cls._DOUYIN_VIDEO_URL_PATTERN,
-                cls._DOUYIN_VIDEO_URL_PATTERN_NEW,
-                cls._DOUYIN_NOTE_URL_PATTERN,
-                cls._DOUYIN_SLIDES_URL_PATTERN,
-                cls._DOUYIN_DISCOVER_URL_PATTERN,
-            ]:
-                match = pattern.search(response_url)
-                if match:
-                    return match.group(1)
+        for pattern in [
+            cls._DOUYIN_VIDEO_URL_PATTERN,
+            cls._DOUYIN_VIDEO_URL_PATTERN_NEW,
+            cls._DOUYIN_NOTE_URL_PATTERN,
+            cls._DOUYIN_SLIDES_URL_PATTERN,
+            cls._DOUYIN_DISCOVER_URL_PATTERN,
+        ]:
+            match = pattern.search(response_url)
+            if match:
+                return match.group(1)
 
-            raise ValueError(f"未在响应地址中找到 aweme_id: {response_url}")
+        raise ValueError(f"未在响应地址中找到 aweme_id: {response_url}")
