@@ -223,6 +223,9 @@ class TiebaParser:
         forum_name = data.forum.name or ""
         # 首楼正文以 origin_thread_info 为准，正文里的 @ 与话题只在它里面
         op_content_list = oti.content or op_post.content
+        # 贴吧自动加在首楼开头的 @楼主 碎片，丢弃
+        if op_content_list and self._frag(op_content_list[0], "type") == self._AT_TYPE:
+            op_content_list = list(op_content_list)[1:]
         content = self._extract_content(op_content_list)
         op_agree_num = (
             data.thread.agree.agree_num if data.thread.HasField("agree") else 0
